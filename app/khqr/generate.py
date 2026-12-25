@@ -1,31 +1,88 @@
-import hashlib
-
-import qrcode
+from dataclasses import dataclass
+from decimal import Decimal
+import io
 import time
-from app.khqr.tlv import tlv, crc
+import qrcode
+from app.khqr.tlv import crc16_ccitt_false, khqr_md5, tlv
 
 CURRENCY = {
     "USD": "840",
     "KHR": "116",
 }
 
-def generate(account_id: str, currency: str, amount: float):
-    amount = f"{int(amount)}" if currency == "KHR" else f"{amount:.2f}"
-    currency = CURRENCY[currency.upper()]
+@dataclass(frozen=True)
+class GeneratedKHQR:
+    qr_string: str
+    md5: str
+    created_at_ms: int
+    expires_at_ms: int
+
+def format_khqr_amount(amount: Decimal, currency: str) -> str:
+    curr = currency.upper()
+    if curr == "KHR":
+        return str(int(amount.quantize(Decimal("1"))))
+    if curr == "USD":
+        return f"{amount.quantize(Decimal('0.01')):.2f}"
+    raise ValueError(f"Unsupported KHQR currency: {currency}")
+
+
+def generate_dynamic_khqr(
+    *,
+    account_id: str,
+    amount: Decimal,
+    currency: str,
+    bill_number: str,
+    merchant_name: str,
+    merchant_city: str,
+    expire_seconds: int = 300,
+    mcc: str = "5999",
+) -> GeneratedKHQR:
+    curr = currency.upper()
+    if curr not in CURRENCY:
+        raise ValueError("KHQR supports only USD or KHR")
+    if amount <= 0:
+        raise ValueError("Dynamic KHQR amount must be greater than 0")
+
     now_ms = int(time.time() * 1000)
-    exp_ms = now_ms + (5 * 60 * 1000)
-    text= tlv("00", "01") +tlv("01","12")+ tlv("53",currency) + tlv("54",amount)+ tlv("29", tlv("00", account_id)) + tlv("59", "test shop") + tlv("52", "5987") + tlv("58", "KH") + tlv("60", "PHNOM PENH") + tlv("99", tlv("00", str(now_ms)) + tlv("01", str(exp_ms))) +"6304"
-    qr = text + crc(text)
-    return qr
+    exp_ms = now_ms + (expire_seconds * 1000)
+    merchant_account_info = tlv("29", tlv("00", account_id.strip()))
+    additional_data = tlv("62", tlv("01", bill_number[:25]))
+    timestamp_data = tlv("99", tlv("00", str(now_ms)) + tlv("01", str(exp_ms)))
 
-def to_png(qr: str, filename: str = "qr.png"):
-    qrcode.make(qr).save(filename)
+    body = (
+        tlv("00", "01")
+        + tlv("01", "12")
+        + merchant_account_info
+        + tlv("52", mcc)
+        + tlv("53", CURRENCY[curr])
+        + tlv("54", format_khqr_amount(amount, curr))
+        + tlv("58", "KH")
+        + tlv("59", merchant_name[:25])
+        + tlv("60", merchant_city[:15])
+        + additional_data
+        + timestamp_data
+        + "6304"
+    )
 
-def md5 (qr: str):
-    return hashlib.md5(qr.encode()).hexdigest()
+    qr_string = body + crc16_ccitt_false(body)
+    return GeneratedKHQR(
+        qr_string=qr_string,
+        md5=khqr_md5(qr_string),
+        created_at_ms=now_ms,
+        expires_at_ms=exp_ms,
+    )
 
-qr = generate(account_id="solyta_phoeurn@bkrt", currency="KHR", amount=100)
 
-print(f"QR: {qr}")
-print(f"MD5: {md5(qr)}")
-to_png(qr, "qr.png")
+def render_qr_png_bytes(qr_string: str) -> bytes:
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(qr_string)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
