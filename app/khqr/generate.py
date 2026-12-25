@@ -2,7 +2,7 @@ import hashlib
 
 import qrcode
 import time
-from khqr.tlv import tlv, crc
+from app.khqr.tlv import tlv, crc
 
 CURRENCY = {
     "USD": "840",
