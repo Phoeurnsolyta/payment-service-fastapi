@@ -2,41 +2,59 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.clients.bakong_client import BakongClient
+from app.clients.order_client import OrderClient
+from app.clients.stripe_client import StripePaymentClient
 from app.core.config import get_settings
 from app.core.consul import deregister_from_consul, register_in_consul
 from app.core.security import AuthenticatedUser, get_current_user
 from app.db.session import Base, engine
 from app.models import payment as _payment_models  # noqa: F401
 from app.routers import bakong as bakong_router
+from app.routers import payments as payments_router
+from app.routers import stripe_demo as stripe_demo_router
+from app.services.payment_service import PaymentService
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    settings = get_settings()
+    setting = get_settings()
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-    bakong_client = BakongClient(settings)
+    bakong_client = BakongClient(setting)
+    stripe_client = StripePaymentClient(setting)
+    order_client = OrderClient(setting)
+
     app.state.bakong_client = bakong_client
+    app.state.stripe_client = stripe_client
+    app.state.order_client = order_client
+    app.state.payment_service = PaymentService(
+        settings=setting,
+        bakong=bakong_client,
+        stripe_client=stripe_client,
+        order_client=order_client,
+    )
 
     service_id = None
-    if settings.consul_enabled:
+    if setting.consul_enabled:
         service_id = await register_in_consul(
-            consul_url=settings.consul_url,
-            service_name=settings.service_name,
-            service_host=settings.service_host,
-            service_port=settings.service_port,
+            consul_url=setting.consul_url,
+            service_name=setting.service_name,
+            service_host=setting.service_host,
+            service_port=setting.service_port,
         )
 
     yield
 
     await bakong_client.aclose()
-    if settings.consul_enabled and service_id:
-        await deregister_from_consul(consul_url=settings.consul_url, service_id=service_id)
+    await order_client.aclose()
+    if setting.consul_enabled and service_id:
+        await deregister_from_consul(consul_url=setting.consul_url, service_id=service_id)
     await engine.dispose()
 
 
-settings = get_settings()
+setting = get_settings()
 app = FastAPI(
     title="Payment Service",
     version="1.0.0",
@@ -50,17 +68,21 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins,
+    allow_origins=setting.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+app.include_router(payments_router.router)
 app.include_router(bakong_router.router)
+app.include_router(stripe_demo_router.router)
+
 
 @app.get("/actuator/health", tags=["Health"])
 async def health():
     return {"status": "UP"}
+
 
 @app.get("/api/me", tags=["Auth Check"])
 async def auth_check(user: AuthenticatedUser = Depends(get_current_user)):

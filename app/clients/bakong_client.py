@@ -8,15 +8,14 @@ from app.core.config import Settings
 from app.schemas.bakong import BakongAPIResponse
 
 class BakongRateLimitError(RuntimeError):
-    """Raised when approaching Bakong's 100 requests/day quota."""
+    pass
 
 
 class BakongClientError(RuntimeError):
-    """Raised on upstream Bakong HTTP or protocol failures."""
+    pass
 
 
 class BakongClient:
-    """Async client for all 10 NBC Bakong v1 endpoints."""
 
     def __init__(self, settings: Settings) -> None:
         self._base_url = settings.bakong_base_url.rstrip("/")
@@ -57,12 +56,23 @@ class BakongClient:
         self._consume_daily_quota()
         headers = {"Authorization": f"Bearer {self._token}"} if authenticated else {}
 
-        response = await self._http.post(endpoint, json=payload, headers=headers)
+        try:
+            response = await self._http.post(endpoint, json=payload, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise BakongClientError(f"Bakong API timed out on {endpoint}") from exc
+        except httpx.HTTPError as exc:
+            raise BakongClientError(
+                f"Bakong API network error on {endpoint}: {exc}"
+            ) from exc
 
-        # Renew token on HTTP 401 and retry the request ONCE
         if response.status_code == 401 and authenticated and retry_on_401:
             await self._refresh_token_locked(failed_token=self._token)
-            return await self._post(endpoint, payload, authenticated=True, retry_on_401=False)
+            return await self._post(
+                endpoint,
+                payload,
+                authenticated=True,
+                retry_on_401=False
+            )
 
         if response.status_code >= 400:
             raise BakongClientError(
@@ -71,28 +81,31 @@ class BakongClient:
 
         parsed = BakongAPIResponse.model_validate(response.json())
 
-        # Bakong may also signal expired token via errorCode == 6 inside HTTP 200
         if parsed.errorCode == 6 and authenticated and retry_on_401:
             await self._refresh_token_locked(failed_token=self._token)
-            return await self._post(endpoint, payload, authenticated=True, retry_on_401=False)
+            return await self._post(
+                endpoint,
+                payload,
+                authenticated=True,
+                retry_on_401=False
+            )
 
         return parsed
 
     async def _refresh_token_locked(self, failed_token: str) -> str:
         async with self._token_lock:
-            # Another coroutine may have already refreshed the token while we waited
             if self._token != failed_token:
                 return self._token
             result = await self.renew_token(self._email)
-            new_token = (result.data or {}).get("token")
+            new_token = (
+                result.data.get("token") if isinstance(result.data, dict) else None
+            )
             if result.responseCode != 0 or not new_token:
                 raise BakongClientError(
                     f"Failed to renew Bakong token: {result.responseMessage}"
                 )
             self._token = new_token
             return self._token
-
-    # --- All 10 Bakong Open API Endpoints (Section A) ---
 
     # 1. POST /v1/renew_token
     async def renew_token(self, email: str | None = None) -> BakongAPIResponse:
