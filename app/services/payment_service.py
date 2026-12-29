@@ -52,7 +52,6 @@ class PaymentService:
         user: AuthenticatedUser,
         req: CreatePaymentRequest,
     ) -> PaymentResponse:
-        # 1. Read real total, currency & status from Order Service (NEVER trust client)
         try:
             order = await self._orders.get_order(req.order_id, user.raw_token)
         except OrderClientError as exc:
@@ -61,7 +60,11 @@ class PaymentService:
                 detail=str(exc),
             ) from exc
 
-        if order.customer_id and order.customer_id != user.user_id:
+        if (
+            self._settings.enforce_order_owner_match
+            and order.customer_id
+            and order.customer_id != user.user_id
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You cannot pay for another customer's order",
@@ -73,7 +76,6 @@ class PaymentService:
                 detail="Order is already paid",
             )
 
-        # 2. Prevent paying the same order twice
         existing_paid = await db.scalar(
             select(Payment).where(
                 Payment.order_id == order.id,
@@ -86,7 +88,6 @@ class PaymentService:
                 detail="Order has already been paid",
             )
 
-        # 3. Expire older PENDING attempts so customer can switch method or retry cleanly
         await db.execute(
             update(Payment)
             .where(Payment.order_id == order.id, Payment.status == PaymentStatus.PENDING)
@@ -102,15 +103,21 @@ class PaymentService:
                 currency = "KHR"
                 amount = (amount * Decimal("4100")).quantize(Decimal("1"))
 
-            khqr = generate_dynamic_khqr(
-                account_id=self._settings.bakong_account_id,
-                amount=amount,
-                currency=currency,
-                bill_number=order.order_number,
-                merchant_name=self._settings.bakong_merchant_name,
-                merchant_city=self._settings.bakong_merchant_city,
-                expire_seconds=self._settings.bakong_qr_expire_seconds,
-            )
+            try:
+                khqr = generate_dynamic_khqr(
+                    account_id=self._settings.bakong_account_id,
+                    amount=amount,
+                    currency=currency,
+                    bill_number=order.order_number,
+                    merchant_name=self._settings.bakong_merchant_name,
+                    merchant_city=self._settings.bakong_merchant_city,
+                    expire_seconds=self._settings.bakong_qr_expire_seconds,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+
             payment = Payment(
                 id=payment_id,
                 order_id=order.id,
@@ -178,14 +185,12 @@ class PaymentService:
 
         now = datetime.now(timezone.utc)
 
-        # Auto-expire PENDING payments past expires_at
         if payment.status == PaymentStatus.PENDING and payment.expires_at and now >= payment.expires_at:
             payment.status = PaymentStatus.EXPIRED
             await db.commit()
             await db.refresh(payment)
             return self.to_response(payment)
 
-        # Check Bakong status while enforcing cooldown (respects 100 req/day limit)
         if (
             payment.status == PaymentStatus.PENDING
             and payment.method == PaymentMethod.BAKONG
@@ -238,8 +243,18 @@ class PaymentService:
         return render_qr_png_bytes(payment.khqr_string)
 
     async def reconcile_pending_bakong_batch(self, db: AsyncSession) -> BatchReconcileResponse:
-        """Batch-check up to 50 pending Bakong payments in ONE API call (saves 100 req/day quota)."""
         now = datetime.now(timezone.utc)
+
+        await db.execute(
+            update(Payment)
+            .where(
+                Payment.method == PaymentMethod.BAKONG,
+                Payment.status == PaymentStatus.PENDING,
+                Payment.expires_at <= now,
+            )
+            .values(status=PaymentStatus.EXPIRED, updated_at=now)
+        )
+
         rows = (
             await db.scalars(
                 select(Payment)
@@ -253,6 +268,7 @@ class PaymentService:
             )
         ).all()
         if not rows:
+            await db.commit()
             return BatchReconcileResponse(checked_count=0, paid_count=0)
 
         by_md5 = {p.khqr_md5: p for p in rows if p.khqr_md5}
@@ -289,6 +305,7 @@ class PaymentService:
         try:
             event = self._stripe.construct_webhook_event(payload, sig_header)
         except (ValueError, stripe.SignatureVerificationError) as exc:
+            logger.warning("Stripe webhook verification failed: %s", exc)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid Stripe webhook: {exc}"
             ) from exc
@@ -318,17 +335,23 @@ class PaymentService:
         elif event_type == "checkout.session.async_payment_failed":
             if payment.status == PaymentStatus.PENDING:
                 payment.status = PaymentStatus.FAILED
-                payment.failure_reason = "Stripe payment failed"
+                payment.failure_reason = "Stripe async payment failed"
                 await db.commit()
         elif event_type == "checkout.session.expired":
             if payment.status == PaymentStatus.PENDING:
                 payment.status = PaymentStatus.EXPIRED
                 await db.commit()
+        elif event_type == "payment_intent.payment_failed":
+
+            last_err = (obj.get("last_payment_error") or {}).get("message") or "Card declined"
+            if payment.status == PaymentStatus.PENDING:
+                payment.failure_reason = str(last_err)[:255]
+                await db.commit()
 
         return WebhookAckResponse(received=True, event_type=event_type)
 
     def _verify_bakong_transaction(self, payment: Payment, tx: BakongTransactionData) -> bool:
-        """Compare receiver account, currency, and exact amount before marking PAID."""
+
         if not tx.toAccountId or not tx.currency or tx.amount is None:
             return False
         same_account = (
@@ -347,12 +370,11 @@ class PaymentService:
         try:
             await db.commit()
         except IntegrityError:
-            # Protected by partial unique index uq_payments_one_paid_per_order
+
             await db.rollback()
             logger.warning("Prevented duplicate PAID record for order %s", payment.order_id)
             return
 
-        # Sync PAID status to Spring Boot Order Service
         try:
             await self._orders.mark_order_paid(
                 order_id=payment.order_id,

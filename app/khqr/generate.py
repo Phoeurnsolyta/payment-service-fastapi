@@ -43,10 +43,15 @@ def generate_dynamic_khqr(
     if amount <= 0:
         raise ValueError("Dynamic KHQR amount must be greater than 0")
 
+    if not account_id or not account_id.strip():
+        raise ValueError("BAKONG_ACCOUNT_ID is not configured")
+    if not bill_number or not bill_number.strip():
+        raise ValueError("bill_number is required")
+
     now_ms = int(time.time() * 1000)
     exp_ms = now_ms + (expire_seconds * 1000)
     merchant_account_info = tlv("29", tlv("00", account_id.strip()))
-    additional_data = tlv("62", tlv("01", bill_number[:25]))
+    additional_data = tlv("62", tlv("01", bill_number.strip()[:25]))
     timestamp_data = tlv("99", tlv("00", str(now_ms)) + tlv("01", str(exp_ms)))
 
     body = (

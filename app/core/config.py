@@ -45,7 +45,8 @@ class Settings(BaseSettings):
     consul_url: str = "http://localhost:8500"
     service_name: str = "payment-service"
     service_host: str = "host.docker.internal"
-    service_port: int = 7777
+    enforce_order_owner_match: bool = False
+    service_port: int = 8000
 
 
 @lru_cache
