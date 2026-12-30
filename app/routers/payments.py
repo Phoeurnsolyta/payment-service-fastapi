@@ -1,9 +1,19 @@
 import uuid
-from fastapi import APIRouter, Depends, Header, Request, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import AuthenticatedUser, get_current_user
-from app.db.session import get_db
+from app.db.session import AsyncSessionLocal, get_db
+from app.models.payment import Payment
 from app.schemas.payment import (
     BatchReconcileResponse,
     CreatePaymentRequest,
@@ -54,7 +64,6 @@ async def get_payment_qr(
     )
 
 
-# NO JWT here — authenticated strictly by Stripe-Signature verification!
 @router.post("/webhooks/stripe", response_model=WebhookAckResponse, status_code=status.HTTP_200_OK)
 async def stripe_webhook(
     request: Request,
@@ -72,5 +81,34 @@ async def reconcile_pending_bakong(
     _: AuthenticatedUser = Depends(get_current_user),
     service: PaymentService = Depends(get_payment_service),
 ):
-    """Batch-check up to 50 pending Bakong payments in 1 API call via check_transaction_by_md5_list."""
     return await service.reconcile_pending_bakong_batch(db)
+
+
+@router.websocket("/ws/{payment_id}")
+async def payment_status_ws(
+    websocket: WebSocket,
+    payment_id: uuid.UUID,
+):
+    ws_manager = websocket.app.state.ws_manager
+    pid = str(payment_id)
+    await ws_manager.connect(pid, websocket)
+    try:
+        async with AsyncSessionLocal() as db:
+            payment = await db.get(Payment, payment_id)
+            if payment:
+                await websocket.send_json(
+                    {
+                        "payment_id": pid,
+                        "order_id": payment.order_id,
+                        "status": payment.status.value,
+                        "method": payment.method.value,
+                        "amount": str(payment.amount),
+                        "currency": payment.currency,
+                        "transaction_ref": payment.transaction_ref,
+                        "failure_reason": payment.failure_reason,
+                    }
+                )
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(pid, websocket)

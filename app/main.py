@@ -1,18 +1,24 @@
 from contextlib import asynccontextmanager
+import logging
+
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+
 from app.clients.bakong_client import BakongClient
 from app.clients.order_client import OrderClient
 from app.clients.stripe_client import StripePaymentClient
 from app.core.config import get_settings
 from app.core.consul import deregister_from_consul, register_in_consul
 from app.core.security import AuthenticatedUser, get_current_user
+from app.core.websocket_manager import PaymentWSManager
 from app.db.session import Base, engine
-from app.models import payment as _payment_models  # noqa: F401
+from app.models import payment as _payment_models
 from app.routers import bakong as bakong_router
 from app.routers import payments as payments_router
 from app.routers import stripe_demo as stripe_demo_router
 from app.services.payment_service import PaymentService
+
+logging.basicConfig(level=logging.INFO)
 
 
 @asynccontextmanager
@@ -25,15 +31,18 @@ async def lifespan(app: FastAPI):
     bakong_client = BakongClient(setting)
     stripe_client = StripePaymentClient(setting)
     order_client = OrderClient(setting)
+    ws_manager = PaymentWSManager()
 
     app.state.bakong_client = bakong_client
     app.state.stripe_client = stripe_client
     app.state.order_client = order_client
+    app.state.ws_manager = ws_manager
     app.state.payment_service = PaymentService(
         settings=setting,
         bakong=bakong_client,
         stripe_client=stripe_client,
         order_client=order_client,
+        ws_manager=ws_manager,
     )
 
     service_id = None

@@ -10,11 +10,10 @@ ZERO_DECIMAL_CURRENCIES = {"JPY", "KRW", "VND"}
 
 
 class StripeClientError(RuntimeError):
-    """Raised when a Stripe API call fails."""
+    pass
 
 
 def to_stripe_unit_amount(amount: Decimal, currency: str) -> int:
-    """Convert major currency amount (e.g. $12.50) to Stripe smallest unit (1250 cents)."""
     if currency.upper() in ZERO_DECIMAL_CURRENCIES:
         return int(amount.quantize(Decimal("1")))
     return int((amount * Decimal("100")).quantize(Decimal("1")))
@@ -34,7 +33,6 @@ class StripePaymentClient:
 
     @property
     def publishable_key(self) -> str:
-        """Safe to send to the website (pk_test_... only, NEVER sk_test_...)."""
         return self._publishable_key
 
     @property
@@ -90,16 +88,19 @@ class StripePaymentClient:
         if ui_mode == "hosted_page":
             params["success_url"] = result_url
             params["cancel_url"] = (
-                f"{self._frontend_base_url}/checkout/{order_id}?cancelled=true"
+                f"{self._frontend_base_url}/stripe-modes?cancelled=true"
+                if order_id.startswith("DEMO-")
+                else f"{self._frontend_base_url}/checkout/{order_id}?cancelled=true"
             )
         else:
-            # embedded_page, form, and elements all use return_url
             params["return_url"] = result_url
 
         try:
             session = self._client.v1.checkout.sessions.create(params=params)
         except stripe.StripeError as exc:
-            raise StripeClientError(f"Stripe Checkout Session error: {exc.user_message or str(exc)}") from exc
+            raise StripeClientError(
+                f"Stripe Checkout Session error: {exc.user_message or str(exc)}"
+            ) from exc
 
         return StripeSessionResult(
             session_id=session.id,
@@ -124,7 +125,6 @@ class StripePaymentClient:
             raise StripeClientError(f"Failed to retrieve Stripe session: {exc}") from exc
 
     def construct_webhook_event(self, payload: bytes, sig_header: str) -> stripe.Event:
-        """Cryptographically verify Stripe-Signature and return the parsed Stripe Event."""
         return stripe.Webhook.construct_event(
             payload=payload,
             sig_header=sig_header,

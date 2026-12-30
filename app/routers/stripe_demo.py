@@ -17,18 +17,17 @@ def get_stripe_client(request: Request) -> StripePaymentClient:
 
 @router.get("/config", response_model=StripePublishableConfigResponse)
 async def get_stripe_config(stripe_client: StripePaymentClient = Depends(get_stripe_client)):
-    """Returns ONLY the publishable key (pk_test_...) — never the secret key."""
     return StripePublishableConfigResponse(
         publishable_key=stripe_client.publishable_key,
         api_version=stripe_client.api_version,
     )
+
 
 @router.post("/demo-session", response_model=StripeSessionResult, status_code=status.HTTP_201_CREATED)
 async def create_demo_session(
     body: CreateStripeDemoSessionRequest,
     stripe_client: StripePaymentClient = Depends(get_stripe_client),
 ):
-    """Quick test endpoint to verify all 4 Stripe UI modes (hosted_page, embedded_page, form, elements)."""
     try:
         return stripe_client.create_checkout_session(
             payment_id=str(uuid.uuid4()),
@@ -39,5 +38,16 @@ async def create_demo_session(
             customer_email=body.customer_email,
             description=body.description,
         )
+    except StripeClientError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.get("/demo-session/{session_id}")
+async def get_demo_session_status(
+    session_id: str,
+    stripe_client: StripePaymentClient = Depends(get_stripe_client),
+):
+    try:
+        return stripe_client.retrieve_checkout_session(session_id)
     except StripeClientError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc

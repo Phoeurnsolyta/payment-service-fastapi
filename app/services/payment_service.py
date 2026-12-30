@@ -2,18 +2,17 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import logging
 import uuid
-
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 import stripe
-
 from app.clients.bakong_client import BakongClient, BakongClientError, BakongRateLimitError
 from app.clients.order_client import OrderClient, OrderClientError
 from app.clients.stripe_client import StripeClientError, StripePaymentClient
 from app.core.config import Settings
 from app.core.security import AuthenticatedUser
+from app.core.websocket_manager import PaymentWSManager
 from app.khqr.generate import generate_dynamic_khqr, render_qr_png_bytes
 from app.models.payment import Payment, PaymentMethod, PaymentStatus
 from app.schemas.bakong import BakongTransactionData
@@ -27,6 +26,16 @@ from app.schemas.payment import (
 logger = logging.getLogger(__name__)
 
 
+def _to_plain_dict(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "to_dict_recursive"):
+        return value.to_dict_recursive()
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    return dict(value)
+
+
 class PaymentService:
     def __init__(
         self,
@@ -34,17 +43,36 @@ class PaymentService:
         bakong: BakongClient,
         stripe_client: StripePaymentClient,
         order_client: OrderClient,
+        ws_manager: PaymentWSManager | None = None,
     ) -> None:
         self._settings = settings
         self._bakong = bakong
         self._stripe = stripe_client
         self._orders = order_client
+        self._ws = ws_manager
 
     def to_response(self, payment: Payment) -> PaymentResponse:
         resp = PaymentResponse.model_validate(payment)
         if payment.method == PaymentMethod.BAKONG:
             resp.qr_image_url = f"/api/payments/{payment.id}/qr"
         return resp
+
+    async def _notify_ws(self, payment: Payment) -> None:
+        if not self._ws:
+            return
+        await self._ws.broadcast(
+            str(payment.id),
+            {
+                "payment_id": str(payment.id),
+                "order_id": payment.order_id,
+                "status": payment.status.value,
+                "method": payment.method.value,
+                "amount": str(payment.amount),
+                "currency": payment.currency,
+                "transaction_ref": payment.transaction_ref,
+                "failure_reason": payment.failure_reason,
+            },
+        )
 
     async def create_payment(
         self,
@@ -189,6 +217,7 @@ class PaymentService:
             payment.status = PaymentStatus.EXPIRED
             await db.commit()
             await db.refresh(payment)
+            await self._notify_ws(payment)
             return self.to_response(payment)
 
         if (
@@ -216,10 +245,14 @@ class PaymentService:
                         payment.status = PaymentStatus.FAILED
                         payment.failure_reason = "Bakong receiver account, currency, or amount mismatch"
                         await db.commit()
+                        await db.refresh(payment)
+                        await self._notify_ws(payment)
                 elif result.errorCode == 3:
                     payment.status = PaymentStatus.FAILED
                     payment.failure_reason = result.responseMessage or "Bakong transaction failed"
                     await db.commit()
+                    await db.refresh(payment)
+                    await self._notify_ws(payment)
                 else:
                     await db.commit()
 
@@ -310,11 +343,20 @@ class PaymentService:
                 status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid Stripe webhook: {exc}"
             ) from exc
 
-        event_type = event["type"]
-        obj = event["data"]["object"]
-        session_id = obj.get("id")
-        metadata = obj.get("metadata") or {}
+        event_dict = _to_plain_dict(event)
+        event_type = event_dict["type"]
+        obj = _to_plain_dict(event_dict["data"]["object"])
+        obj_id = obj.get("id")
+        metadata = _to_plain_dict(obj["metadata"]) if obj.get("metadata") else {}
         payment_id_str = metadata.get("payment_id")
+
+        logger.info(
+            "Stripe webhook received: type=%s obj_id=%s payment_id=%s payment_status=%s",
+            event_type,
+            obj_id,
+            payment_id_str,
+            obj.get("payment_status") or obj.get("status"),
+        )
 
         payment: Payment | None = None
         if payment_id_str:
@@ -322,36 +364,48 @@ class PaymentService:
                 payment = await db.get(Payment, uuid.UUID(payment_id_str))
             except ValueError:
                 payment = None
-        if payment is None and session_id:
-            payment = await db.scalar(select(Payment).where(Payment.stripe_session_id == session_id))
+        if payment is None and obj_id:
+            payment = await db.scalar(select(Payment).where(Payment.stripe_session_id == obj_id))
 
         if not payment:
+            logger.warning(
+                "Stripe webhook ignored: no payment found for payment_id=%s obj_id=%s",
+                payment_id_str,
+                obj_id,
+            )
             return WebhookAckResponse(received=True, event_type=event_type, ignored=True)
 
         if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
-            if obj.get("payment_status") == "paid":
-                tx_ref = str(obj.get("payment_intent") or session_id)
+            if obj.get("payment_status") in ("paid", "no_payment_required"):
+                tx_ref = str(obj.get("payment_intent") or obj_id)
                 await self._mark_paid(db, payment, transaction_ref=tx_ref)
+        elif event_type == "payment_intent.succeeded":
+            await self._mark_paid(db, payment, transaction_ref=str(obj_id))
         elif event_type == "checkout.session.async_payment_failed":
             if payment.status == PaymentStatus.PENDING:
                 payment.status = PaymentStatus.FAILED
                 payment.failure_reason = "Stripe async payment failed"
                 await db.commit()
+                await db.refresh(payment)
+                await self._notify_ws(payment)
         elif event_type == "checkout.session.expired":
             if payment.status == PaymentStatus.PENDING:
                 payment.status = PaymentStatus.EXPIRED
                 await db.commit()
+                await db.refresh(payment)
+                await self._notify_ws(payment)
         elif event_type == "payment_intent.payment_failed":
-
-            last_err = (obj.get("last_payment_error") or {}).get("message") or "Card declined"
+            last_err_obj = _to_plain_dict(obj["last_payment_error"]) if obj.get("last_payment_error") else {}
+            last_err = last_err_obj.get("message") or "Card declined"
             if payment.status == PaymentStatus.PENDING:
                 payment.failure_reason = str(last_err)[:255]
                 await db.commit()
+                await db.refresh(payment)
+                await self._notify_ws(payment)
 
         return WebhookAckResponse(received=True, event_type=event_type)
 
     def _verify_bakong_transaction(self, payment: Payment, tx: BakongTransactionData) -> bool:
-
         if not tx.toAccountId or not tx.currency or tx.amount is None:
             return False
         same_account = (
@@ -363,17 +417,25 @@ class PaymentService:
 
     async def _mark_paid(self, db: AsyncSession, payment: Payment, transaction_ref: str) -> None:
         if payment.status == PaymentStatus.PAID:
-            return  # Idempotent
+            return
 
         payment.status = PaymentStatus.PAID
         payment.transaction_ref = transaction_ref
         try:
             await db.commit()
+            await db.refresh(payment)
         except IntegrityError:
-
             await db.rollback()
             logger.warning("Prevented duplicate PAID record for order %s", payment.order_id)
             return
+
+        logger.info(
+            "Payment %s marked PAID (order=%s, method=%s, tx=%s)",
+            payment.id,
+            payment.order_id,
+            payment.method.value,
+            transaction_ref,
+        )
 
         try:
             await self._orders.mark_order_paid(
@@ -384,3 +446,4 @@ class PaymentService:
             )
         except OrderClientError as exc:
             logger.error("Payment %s marked PAID, but Order Service sync failed: %s", payment.id, exc)
+        await self._notify_ws(payment)
